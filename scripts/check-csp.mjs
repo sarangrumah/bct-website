@@ -54,6 +54,23 @@ const TOKEN_TERLARANG = "unsafe-eval";
 
 const NEXT_CONFIG = "next.config.ts";
 
+/**
+ * Kunci properti `output` yang SAH secara sintaks TypeScript — dua bentuk:
+ *   (a) telanjang `output:`, TAPI tidak bila didahului kutip, huruf/angka/_, `$`, atau `.`,
+ *       sehingga `outputFileTracingRoot`, `myOutput`, dan `config.output` tidak ikut terbaca;
+ *   (b) berkutip `"output":` / `'output':` — keduanya TypeScript sah, dan dulu TIDAK TERLIHAT
+ *       sama sekali: `{ "output": "standalone" }` diputus "output tidak disebut" sehingga artefak
+ *       standalone diam-diam jadi opsional.
+ * Kutip pembuka yang TIDAK ditutup sebelum titik dua berarti posisinya ada DI DALAM string
+ * (`env: { X: "output: standalone" }`) — itu sengaja BUKAN kunci: memperlakukannya sebagai kunci
+ * memerahkan CI untuk config yang sah.
+ * Flag `g` wajib karena pemakainya matchAll() — alasannya di targetDefault().
+ */
+const KUNCI_OUTPUT = /(?:(["'])output\1|(?<!["'\w$.])output)\s*:\s*/g;
+
+/** Nilai literal string tepat sesudah `output:` — kutip tunggal, ganda, atau backtick. */
+const NILAI_LITERAL = /^(["'`])([^"'`]*)\1/;
+
 const errors = [];
 
 /** Deskripsi bentuk nilai TANPA pernah mencetak isinya (log CI itu publik). */
@@ -87,18 +104,52 @@ function targetDefault() {
     return [];
   }
   const bersih = tanpaKomentar(src);
-  const literal = /\boutput\s*:\s*(["'`])([^"'`]*)\1/.exec(bersih);
+
+  // matchAll, BUKAN exec. exec() hanya mengambil kecocokan PERTAMA, sehingga satu dekoy yang
+  // kebetulan berdiri lebih dulu di berkas (`const lain = { output: "export" };` di atas config
+  // asli) mengalahkan `output: "standalone"` yang sungguhan: artefak standalone diputus opsional
+  // dan guard tetap hijau meski artefak yang justru disalin ke image Docker hilang — fail-open
+  // yang peka URUTAN. Dengan mengumpulkan SEMUA literal lalu memeriksa keanggotaannya, semantik
+  // "cocok di mana pun" kembali seperti sebelum nilai literal ikut dibaca.
+  const literal = [];
+  let nonLiteral = false;
+  for (const m of bersih.matchAll(KUNCI_OUTPUT)) {
+    const sisa = bersih.slice(m.index + m[0].length);
+    const nilai = NILAI_LITERAL.exec(sisa);
+    if (nilai) literal.push(nilai[2].trim());
+    else if (!sisa.startsWith("{")) nonLiteral = true; // `output: {` = objek, lihat di bawah
+  }
+
   let standalone;
   let alasan;
-  if (literal) {
-    standalone = literal[2].trim() === "standalone";
-    alasan = `output:"${literal[2].trim()}"`;
-  } else if (/\boutput\s*:/.test(bersih)) {
-    // Fail-closed: `output: mode` / `output: cfg.out` tidak terbaca statis. Menganggapnya BUKAN
-    // standalone berarti artefak yang justru disalin ke image Docker boleh hilang diam-diam
-    // sementara guard tetap hijau. Lebih baik CI merah dan memaksa penjelasan.
+  if (literal.includes("standalone")) {
+    standalone = true;
+    alasan = `output:"standalone" ada di antara ${literal.length} literal output`;
+  } else if (nonLiteral) {
+    // Fail-closed: `output: mode`, `output: cfg.out`, `output: ci ? a : b` tidak terbaca statis.
+    // Menganggapnya BUKAN standalone berarti artefak yang disalin ke image Docker boleh hilang
+    // diam-diam sementara guard tetap hijau. Lebih baik CI merah dan memaksa penjelasan.
+    //
+    // Dua bentuk sengaja DIKELUARKAN dari cabang ini karena memerahkan CI untuk config yang sah
+    // (keduanya sempat terukur exit 0 → exit 1, lalu dikembalikan ke exit 0):
+    //   - `output: { ... }` — objek, bukan mode build. Bentuk normal pada override webpack
+    //     (`return { ...config, output: { ...config.output, publicPath } }`) dan pada kunci
+    //     bersarang seperti `logging: { output: "verbose" }`; ditangani cek startsWith("{").
+    //   - `output:` yang berada DI DALAM string, mis. `env: { X: "output: standalone" }`;
+    //     ditangani KUNCI_OUTPUT yang menolak kutip pembuka tanpa penutup.
+    //
+    // Catatan sadar — ini SATU TAKIK lebih ketat daripada perbaikan minimum yang diminta audit
+    // putaran 3 ("fail-closed hanya bila tidak ada literal sama sekali"): cabang ini dipakai bila
+    // tidak ada literal yang berbunyi "standalone", bukan bila tidak ada literal sama sekali.
+    // Alasannya, aturan "literal apa pun mematikan fail-closed" menyisakan celah dari KELUARGA
+    // YANG SAMA dengan fail-open yang ditambal di atas: config asli non-literal (`output: mode`)
+    // cukup dilawan satu dekoy `output: "export"` untuk kembali dianggap bukan standalone.
+    // Kedua varian memberi hasil identik pada seluruh kasus terukur (S1–S6, T1–T13, U1–U2).
     standalone = true;
     alasan = "output disebut tapi nilainya bukan literal ⇒ dianggap standalone (fail-closed)";
+  } else if (literal.length) {
+    standalone = false;
+    alasan = `${literal.length} literal output dibaca, tidak satu pun "standalone"`;
   } else {
     standalone = false;
     alasan = "output tidak disebut";
