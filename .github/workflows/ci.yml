@@ -30,8 +30,15 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Guard CSP (header produksi wajib bebas 'unsafe-eval')
+      # Kedua guard di bawah memeriksa ARTEFAK yang baru saja dibangun DI RUNNER INI.
+      # Batas klaimnya: build produksi Vercel dilakukan Vercel sendiri dan tidak diperiksa
+      # di sini. Yang diperiksa untuk artefak yang benar-benar didistribusikan adalah
+      # image GHCR — guard yang sama dijalankan di dalam Dockerfile stage `build`.
+      - name: Guard CSP (artefak build runner ini bebas 'unsafe-eval')
         run: node scripts/check-csp.mjs
+
+      - name: Guard PII (bundel klien runner ini bebas data pribadi owner)
+        run: node scripts/check-pii.mjs
 
       - name: Audit dependency (fail di high/critical)
         run: npm audit --omit=dev --audit-level=high
@@ -54,5 +61,7 @@ jobs:
     needs: quality
     steps:
       - uses: actions/checkout@v4
+      # Guard CSP & PII ikut berjalan DI DALAM build ini (Dockerfile stage `build`),
+      # jadi job ini juga membuktikan image tidak bisa terbentuk dari artefak kotor.
       - name: Build image (verifikasi saja, tidak push)
         run: docker build -t bct-website:ci .

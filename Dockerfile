@@ -10,8 +10,17 @@ FROM node:22-alpine AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-ENV NEXT_TELEMETRY_DISABLED=1
+# NODE_ENV disetel EKSPLISIT, bukan diserahkan ke default Next: next.config.ts menambahkan
+# 'unsafe-eval' ke CSP saat NODE_ENV === "development", dan nilai itu DIBAKAR ke
+# routes-manifest.json pada saat build. Tanpa baris ini, kebersihan header di dalam image
+# hanya bergantung pada Next yang kebetulan mengisi fallback "production".
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
+# Guard dijalankan DI DALAM build image, bukan cuma di CI: image tidak akan pernah terbentuk
+# (apalagi ter-push ke GHCR) dari artefak yang melanggar, terlepas dari workflow mana yang
+# memanggil `docker build`.
+RUN node scripts/check-csp.mjs && node scripts/check-pii.mjs
 
 FROM node:22-alpine AS runner
 WORKDIR /app

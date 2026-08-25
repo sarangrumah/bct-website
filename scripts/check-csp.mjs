@@ -1,58 +1,139 @@
 /**
- * CSP guard (dijalankan CI SETELAH `npm run build`):
- * Header produksi TIDAK BOLEH pernah memuat 'unsafe-eval'.
+ * CSP guard (dijalankan SETELAH `npm run build`, di CI dan di dalam stage build Docker):
+ * artefak build yang baru saja dihasilkan TIDAK BOLEH memuat 'unsafe-eval'.
  *
  * Latar (G-14 → G-15): next.config.ts hanya menambahkan 'unsafe-eval' ketika
  * NODE_ENV === "development". Nilai CSP itu DIBAKAR ke routes-manifest.json pada saat
- * BUILD, jadi yang menentukan header produksi adalah NODE_ENV saat build — bukan saat
- * request. `next build --debug-prerender` (atau NODE_ENV=development yang bocor ke stage
- * build Docker) menghasilkan artefak longgar dengan exit code 0, tanpa jejak di kode.
+ * BUILD, jadi yang menentukan header adalah NODE_ENV saat build — bukan saat request.
+ * `next build --debug-prerender` (atau NODE_ENV=development yang bocor ke stage build
+ * Docker) menghasilkan artefak longgar dengan exit code 0, tanpa jejak di kode.
  * Karena itu skrip ini memeriksa ARTEFAK HASIL BUILD, bukan sumbernya.
  *
+ * BATAS KLAIM (jangan dilebihkan): yang dibuktikan skrip ini adalah artefak yang ada di
+ * mesin yang menjalankannya — runner CI atau stage build Docker. Artefak produksi Vercel
+ * dibangun terpisah oleh Vercel dan TIDAK diperiksa di sini. Yang membuat guard ini
+ * bernilai untuk produksi adalah kesamaan sumber + fakta bahwa image yang dirilis ke GHCR
+ * memang dibangun lewat Dockerfile yang menjalankan skrip ini (Dockerfile stage `build`).
+ *
  * Fail-closed: berkas hilang / tidak terbaca / JSON rusak / bentuk manifest tak dikenali /
- * header CSP tidak ketemu sama sekali => GAGAL. Guard yang lolos hanya karena tidak
- * menemukan apa pun lebih berbahaya daripada tidak ada guard.
+ * header CSP tidak ketemu sama sekali / tidak ada satu pun direktif yang bisa dipindai
+ * => GAGAL. Guard yang lolos hanya karena tidak menemukan apa pun lebih berbahaya
+ * daripada tidak ada guard.
  *
  * Pakai:
- *   node scripts/check-csp.mjs                 # target default (lihat DEFAULT_TARGETS)
+ *   node scripts/check-csp.mjs                 # target default (lihat targetDefault())
  *   node scripts/check-csp.mjs <manifest.json> # target eksplisit (uji fixture), semua wajib ada
  */
 import { existsSync, readFileSync } from "node:fs";
 
-const CSP_HEADER = "content-security-policy";
+/**
+ * Semua header yang namanya DIAWALI ini ikut diperiksa, sehingga
+ * `Content-Security-Policy-Report-Only` tidak lolos begitu saja. Report-Only memang tidak
+ * menegakkan apa pun di browser, tapi ia adalah tempat paling gampang untuk "mencoba"
+ * melonggarkan kebijakan lalu lupa mencabutnya — dan isinya tetap terbit ke publik.
+ */
+const CSP_KEY_PREFIX = "content-security-policy";
 
 /**
- * Token terlarang. Batas kiri/kanan dibuat eksplisit agar:
- *  - tahan variasi penulisan: 'unsafe-eval', "unsafe-eval", UNSAFE-EVAL, tanpa kutip,
- *    spasi berlebih di sekitarnya;
- *  - TIDAK ikut menangkap keyword lain yang kebetulan mengandungnya (mis. wasm-unsafe-eval,
- *    yang merupakan relaksasi berbeda dan bukan cakupan guard ini).
+ * Hanya direktif inilah yang menentukan boleh-tidaknya eval. Pemindaian sengaja DIBATASI
+ * ke sini supaya nilai yang aman tidak memerahkan CI: `report-uri https://x/unsafe-eval`,
+ * `script-src https://unsafe-eval.example.com`, dan `https://cdn.example.com/unsafe-eval.js`
+ * semuanya bukan pelanggaran (yang terakhir dua pun lolos karena pencocokan per token, lihat
+ * tokenTerlarang()).
  */
-const FORBIDDEN = /(?<![a-z0-9_-])unsafe-eval(?![a-z0-9_-])/i;
+const DIREKTIF_DIPINDAI = new Set(["script-src", "script-src-elem", "default-src"]);
 
-const DEFAULT_TARGETS = [
-  { path: ".next/routes-manifest.json", required: true, label: "build utama" },
-  {
-    path: ".next/standalone/.next/routes-manifest.json",
-    required: false, // hanya ada bila output: "standalone" — inilah yang disalin ke image Docker
-    label: "artefak standalone (Docker)",
-  },
-];
+/**
+ * Yang dilarang adalah TOKEN utuh `unsafe-eval` (dengan atau tanpa kutip, huruf besar/kecil
+ * bebas). Karena pencocokan dilakukan per token yang dipisah spasi, host/URL yang kebetulan
+ * mengandung kata itu tidak ikut tertangkap. `wasm-unsafe-eval` adalah keyword LAIN dan
+ * sengaja di luar cakupan guard ini (relaksasi berbeda; kalau kelak dilarang juga, tambahkan
+ * eksplisit ke sini agar keputusannya terlihat).
+ */
+const TOKEN_TERLARANG = "unsafe-eval";
+
+const NEXT_CONFIG = "next.config.ts";
+
+const errors = [];
+
+/** Deskripsi bentuk nilai TANPA pernah mencetak isinya (log CI itu publik). */
+function bentuk(value) {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return `array(${value.length})`;
+  if (typeof value !== "object") return typeof value;
+  return `object{${Object.keys(value).join(", ")}}`;
+}
+
+/** Buang komentar supaya `output: "standalone"` yang dikomentari tidak ikut terbaca. */
+function tanpaKomentar(src) {
+  return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+/**
+ * `output: "standalone"` di next.config.ts menentukan apakah
+ * .next/standalone/.next/routes-manifest.json PASTI ada pada build yang benar. Dulu nilai
+ * `required` di sini konstanta `false`, jadi artefak yang justru masuk image Docker boleh
+ * hilang tanpa membuat guard protes. Sekarang ia mengikuti config.
+ */
+function targetDefault() {
+  let src;
+  try {
+    src = readFileSync(NEXT_CONFIG, "utf8");
+  } catch (err) {
+    errors.push(
+      `${NEXT_CONFIG} tidak terbaca (${err.code ?? err.message}) — guard tidak bisa menentukan ` +
+        `apakah artefak standalone wajib ada. Jalankan dari root repo.`
+    );
+    return [];
+  }
+  const standalone = /\boutput\s*:\s*["'`]standalone["'`]/.test(tanpaKomentar(src));
+  console.log(
+    `csp: next.config.ts → output:"standalone" ${standalone ? "AKTIF" : "tidak aktif"} ` +
+      `⇒ artefak standalone ${standalone ? "WAJIB ada" : "boleh tidak ada"}.`
+  );
+  return [
+    { path: ".next/routes-manifest.json", required: true, label: "build utama" },
+    {
+      path: ".next/standalone/.next/routes-manifest.json",
+      required: standalone, // inilah artefak yang disalin ke image Docker
+      label: "artefak standalone (Docker)",
+    },
+  ];
+}
+
+/** Buang kutip pembungkus token CSP: `'unsafe-eval'` → `unsafe-eval`. */
+function lepasKutip(token) {
+  const m = /^(['"])(.*)\1$/.exec(token);
+  return m ? m[2] : token;
+}
+
+/**
+ * Pindai satu nilai header CSP. Mengembalikan token terlarang yang ditemukan pada direktif
+ * yang dipindai, plus berapa direktif yang benar-benar terpindai (0 = tidak membuktikan apa pun).
+ */
+function pindaiCsp(value) {
+  const pelanggaran = [];
+  let direktifDipindai = 0;
+  for (const potongan of value.split(";")) {
+    const bagian = potongan.trim().split(/\s+/).filter(Boolean);
+    if (bagian.length === 0) continue;
+    const direktif = bagian[0].toLowerCase();
+    if (!DIREKTIF_DIPINDAI.has(direktif)) continue;
+    direktifDipindai += 1;
+    for (const token of bagian.slice(1)) {
+      if (lepasKutip(token).toLowerCase() === TOKEN_TERLARANG) {
+        pelanggaran.push({ direktif, token });
+      }
+    }
+  }
+  return { pelanggaran, direktifDipindai };
+}
 
 const argv = process.argv.slice(2);
 const targets = argv.length
   ? argv.map((path) => ({ path, required: true, label: "argumen CLI" }))
-  : DEFAULT_TARGETS;
+  : targetDefault();
 
-/** Potongan nilai header di sekitar pelanggaran, supaya pesan gagal bisa ditindaklanjuti. */
-function excerpt(value, index, length, span = 60) {
-  const start = Math.max(0, index - span);
-  const end = Math.min(value.length, index + length + span);
-  const cut = value.slice(start, end).replace(/\s+/g, " ");
-  return `${start > 0 ? "…" : ""}${cut}${end < value.length ? "…" : ""}`;
-}
-
-const errors = [];
 let filesChecked = 0;
 let cspHeadersChecked = 0;
 let violationFound = false; // true hanya bila token terlarang benar-benar ketemu
@@ -95,11 +176,28 @@ for (const target of targets) {
     continue;
   }
 
+  // `onMatchHeaders` adalah jalur header kedua di routes-manifest (dipakai Next untuk header
+  // yang dilekatkan saat rute cocok). Dulu tidak diperiksa sama sekali: nilai longgar di sana
+  // lolos tanpa suara.
+  if (manifest.onMatchHeaders !== undefined && !Array.isArray(manifest.onMatchHeaders)) {
+    errors.push(
+      `bentuk ${target.path} tidak dikenali: field "onMatchHeaders" ada tapi bukan array ` +
+        `(${bentuk(manifest.onMatchHeaders)}) — perbarui scripts/check-csp.mjs sebelum melanjutkan.`
+    );
+    continue;
+  }
+
+  const semuaEntri = [
+    ...manifest.headers.map((entry) => ({ entry, asal: "headers" })),
+    ...(manifest.onMatchHeaders ?? []).map((entry) => ({ entry, asal: "onMatchHeaders" })),
+  ];
+
   let cspInFile = 0;
-  for (const entry of manifest.headers) {
+  let direktifInFile = 0;
+  for (const { entry, asal } of semuaEntri) {
     if (!entry || typeof entry !== "object" || !Array.isArray(entry.headers)) {
       errors.push(
-        `bentuk ${target.path} tidak dikenali: entri headers tanpa array "headers" → ${JSON.stringify(entry).slice(0, 120)}`
+        `bentuk ${target.path} tidak dikenali: entri ${asal} tanpa array "headers" → ${bentuk(entry)}`
       );
       continue;
     }
@@ -108,22 +206,25 @@ for (const target of targets) {
     for (const header of entry.headers) {
       if (!header || typeof header.key !== "string" || typeof header.value !== "string") {
         errors.push(
-          `bentuk ${target.path} tidak dikenali: header tanpa key/value string pada rute ${route} → ${JSON.stringify(header).slice(0, 120)}`
+          `bentuk ${target.path} tidak dikenali: header tanpa key/value string pada rute ${route} (${asal}) → ${bentuk(header)}`
         );
         continue;
       }
-      if (header.key.toLowerCase() !== CSP_HEADER) continue;
+      if (!header.key.trim().toLowerCase().startsWith(CSP_KEY_PREFIX)) continue;
 
       cspInFile += 1;
-      const hit = FORBIDDEN.exec(header.value);
-      if (hit) {
+      const { pelanggaran, direktifDipindai } = pindaiCsp(header.value);
+      direktifInFile += direktifDipindai;
+
+      for (const { direktif, token } of pelanggaran) {
         violationFound = true;
         errors.push(
-          `'unsafe-eval' terbakar ke header produksi.\n` +
+          `'unsafe-eval' terbakar ke header CSP artefak build.\n` +
             `    berkas   : ${target.path} (${target.label})\n` +
-            `    rute     : ${route}\n` +
-            `    header   : ${header.key}\n` +
-            `    potongan : ${excerpt(header.value, hit.index, hit[0].length)}`
+            `    rute     : ${route} (${asal})\n` +
+            `    header   : ${header.key.trim()}\n` +
+            `    direktif : ${direktif}\n` +
+            `    token    : ${token}`
         );
       }
     }
@@ -133,6 +234,12 @@ for (const target of targets) {
     errors.push(
       `tidak ada header Content-Security-Policy sama sekali di ${target.path} (${target.label}) — ` +
         `header hilang dari next.config.ts atau bentuk manifest berubah. Guard menolak lolos tanpa bukti.`
+    );
+  } else if (direktifInFile === 0) {
+    errors.push(
+      `header CSP ada di ${target.path} (${target.label}) tetapi tidak satu pun memuat direktif ` +
+        `${[...DIREKTIF_DIPINDAI].join("/")} — tidak ada yang bisa dipindai, jadi lolosnya guard tidak ` +
+        `berarti apa-apa. Periksa next.config.ts atau perbarui DIREKTIF_DIPINDAI.`
     );
   }
   cspHeadersChecked += cspInFile;
@@ -159,5 +266,6 @@ if (errors.length) {
 }
 
 console.log(
-  `csp: OK — ${cspHeadersChecked} header Content-Security-Policy diperiksa di ${filesChecked} manifest, tidak ada 'unsafe-eval'.`
+  `csp: OK — ${cspHeadersChecked} header CSP diperiksa di ${filesChecked} manifest, ` +
+    `tidak ada token '${TOKEN_TERLARANG}' pada direktif ${[...DIREKTIF_DIPINDAI].join("/")}.`
 );
