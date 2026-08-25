@@ -30,6 +30,9 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Guard CSP (header produksi wajib bebas 'unsafe-eval')
+        run: node scripts/check-csp.mjs
+
       - name: Audit dependency (fail di high/critical)
         run: npm audit --omit=dev --audit-level=high
 
