@@ -86,9 +86,25 @@ function targetDefault() {
     );
     return [];
   }
-  const standalone = /\boutput\s*:\s*["'`]standalone["'`]/.test(tanpaKomentar(src));
+  const bersih = tanpaKomentar(src);
+  const literal = /\boutput\s*:\s*(["'`])([^"'`]*)\1/.exec(bersih);
+  let standalone;
+  let alasan;
+  if (literal) {
+    standalone = literal[2].trim() === "standalone";
+    alasan = `output:"${literal[2].trim()}"`;
+  } else if (/\boutput\s*:/.test(bersih)) {
+    // Fail-closed: `output: mode` / `output: cfg.out` tidak terbaca statis. Menganggapnya BUKAN
+    // standalone berarti artefak yang justru disalin ke image Docker boleh hilang diam-diam
+    // sementara guard tetap hijau. Lebih baik CI merah dan memaksa penjelasan.
+    standalone = true;
+    alasan = "output disebut tapi nilainya bukan literal ⇒ dianggap standalone (fail-closed)";
+  } else {
+    standalone = false;
+    alasan = "output tidak disebut";
+  }
   console.log(
-    `csp: next.config.ts → output:"standalone" ${standalone ? "AKTIF" : "tidak aktif"} ` +
+    `csp: next.config.ts → ${alasan} ` +
       `⇒ artefak standalone ${standalone ? "WAJIB ada" : "boleh tidak ada"}.`
   );
   return [
@@ -101,28 +117,45 @@ function targetDefault() {
   ];
 }
 
-/** Buang kutip pembungkus token CSP: `'unsafe-eval'` → `unsafe-eval`. */
+/**
+ * Buang kutip pembungkus token CSP: `'unsafe-eval'` → `unsafe-eval`.
+ * Kutip dilepas PER SISI, bukan berpasangan: bentuk tak seimbang (`"unsafe-eval'`,
+ * `'unsafe-eval`, `unsafe-eval"`) ikut dinormalkan. Nilai begitu bukan CSP yang sah, tapi guard
+ * memilih menangkapnya daripada meloloskannya. Pencocokan tetap per token yang dipisah spasi,
+ * jadi host/URL yang kebetulan memuat kata itu tidak ikut tertangkap.
+ */
 function lepasKutip(token) {
-  const m = /^(['"])(.*)\1$/.exec(token);
-  return m ? m[2] : token;
+  return token.replace(/^['"]|['"]$/g, "");
 }
 
 /**
  * Pindai satu nilai header CSP. Mengembalikan token terlarang yang ditemukan pada direktif
  * yang dipindai, plus berapa direktif yang benar-benar terpindai (0 = tidak membuktikan apa pun).
+ *
+ * KOMA DIPECAH LEBIH DULU, BARU TITIK KOMA. Satu nilai header boleh memuat BEBERAPA kebijakan
+ * yang dipisah koma (CSP3 "parse a serialized CSP list"; RFC 9110 §5.3 menggabungkan header
+ * senama dengan koma) dan browser menegakkan SEMUANYA. Memecah pada ";" saja meloloskan dua
+ * bentuk sah — keduanya terukur exit 0 sebelum tambalan ini:
+ *   (a) `frame-ancestors 'none', script-src 'self' 'unsafe-eval'` — direktif sesudah koma
+ *       terbaca sebagai token milik direktif SEBELUM koma, lalu seluruh potongan dilewati
+ *       karena nama itu di luar DIREKTIF_DIPINDAI;
+ *   (b) `script-src 'self' 'unsafe-eval', img-src 'self'` — token tepat sebelum koma membawa
+ *       ekor "," sehingga tidak lagi sama persis dengan TOKEN_TERLARANG.
  */
 function pindaiCsp(value) {
   const pelanggaran = [];
   let direktifDipindai = 0;
-  for (const potongan of value.split(";")) {
-    const bagian = potongan.trim().split(/\s+/).filter(Boolean);
-    if (bagian.length === 0) continue;
-    const direktif = bagian[0].toLowerCase();
-    if (!DIREKTIF_DIPINDAI.has(direktif)) continue;
-    direktifDipindai += 1;
-    for (const token of bagian.slice(1)) {
-      if (lepasKutip(token).toLowerCase() === TOKEN_TERLARANG) {
-        pelanggaran.push({ direktif, token });
+  for (const kebijakan of value.split(",")) {
+    for (const potongan of kebijakan.split(";")) {
+      const bagian = potongan.trim().split(/\s+/).filter(Boolean);
+      if (bagian.length === 0) continue;
+      const direktif = bagian[0].toLowerCase();
+      if (!DIREKTIF_DIPINDAI.has(direktif)) continue;
+      direktifDipindai += 1;
+      for (const token of bagian.slice(1)) {
+        if (lepasKutip(token).toLowerCase() === TOKEN_TERLARANG) {
+          pelanggaran.push({ direktif, token });
+        }
       }
     }
   }
