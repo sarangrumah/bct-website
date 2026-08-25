@@ -6,11 +6,75 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
+  # Satu-satunya jalur yang benar-benar MENDISTRIBUSIKAN artefak BCT adalah push image ke
+  # ghcr.io di bawah. Sebelum perbaikan ini, jalur itu tidak punya satu pun langkah yang
+  # membuktikan artefaknya bersih, dan cek CHANGELOG-nya bahkan berjalan SETELAH `push: true`
+  # sehingga image sudah terlanjur publik ketika ceknya gagal.
+  #
+  # Kenapa bukan `needs: quality`: `needs:` hanya bisa menunjuk job di WORKFLOW YANG SAMA;
+  # job `quality` tinggal di ci.yml, jadi `needs: quality` di sini tidak akan pernah
+  # ter-resolve. `workflow_call` (memanggil ci.yml sebagai reusable workflow) sudah
+  # dipertimbangkan dan DITOLAK: ci.yml memuat governance check yang membandingkan HEAD~1,
+  # dan commit rilis (yang lazimnya hanya memindahkan blok CHANGELOG) akan memerahkan rilis
+  # karena alasan kebijakan dokumentasi, bukan karena artefaknya tidak aman. Jadi job
+  # `verify` di bawah mengulang HANYA pemeriksaan yang menentukan kebersihan artefak.
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # dibutuhkan gitleaks
+
+      # Paling murah dan paling sering gagal → jalankan pertama, dan yang penting:
+      # SEBELUM apa pun ter-push. Dulu langkah ini ada di bawah `push: true`.
+      - name: Cek CHANGELOG memuat versi ini
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          grep -q "## \[$VERSION\]" CHANGELOG.md || {
+            echo "::error::CHANGELOG.md belum memuat heading ## [$VERSION] — rilis harus terdokumentasi."
+            exit 1
+          }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Guard CSP (artefak build runner ini bebas 'unsafe-eval')
+        run: node scripts/check-csp.mjs
+
+      - name: Guard PII (bundel klien runner ini bebas data pribadi owner)
+        run: node scripts/check-pii.mjs
+
+      - name: Audit dependency (fail di high/critical)
+        run: npm audit --omit=dev --audit-level=high
+
+      # Rahasia yang ter-commit ikut masuk image lewat `COPY . .` di stage build,
+      # jadi ini pemeriksaan artefak, bukan sekadar kebersihan repo.
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   publish-image:
     runs-on: ubuntu-latest
+    needs: verify
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
@@ -32,6 +96,10 @@ jobs:
             type=semver,pattern={{version}}
             type=raw,value=latest
 
+      # Pertahanan lapis kedua yang tidak bergantung pada urutan job sama sekali:
+      # Dockerfile stage `build` menjalankan scripts/check-csp.mjs + scripts/check-pii.mjs
+      # sesudah `npm run build`. Artefak kotor => `docker build` gagal => tidak ada yang
+      # ter-push, bahkan seandainya job `verify` dilewati/dihapus.
       - name: Build & push
         uses: docker/build-push-action@v6
         with:
@@ -39,11 +107,3 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-
-      - name: Cek CHANGELOG memuat versi ini
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          grep -q "## \[$VERSION\]" CHANGELOG.md || {
-            echo "::error::CHANGELOG.md belum memuat heading ## [$VERSION] — rilis harus terdokumentasi."
-            exit 1
-          }
