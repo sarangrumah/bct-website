@@ -30,6 +30,17 @@ jobs:
       - name: Build
         run: npm run build
 
+      # WAJIB SETELAH `npm run build`: guard membaca artefak (.next/server/app +
+      # .next/routes-manifest.json), bukan kode sumber. Dijalankan sebelum langkah
+      # yang lebih lambat/berisik supaya kegagalan tautan terlihat lebih dulu.
+      # CATATAN PENGGABUNGAN (lead): PR #1 (branch ci/guards, G-15/G-22) menyisipkan
+      # `Guard CSP` dan `Guard PII` pada titik yang SAMA persis — antara `Build` dan
+      # `Audit dependency`. Ketiganya independen dan tidak punya urutan wajib di
+      # antara mereka; saat digabung cukup taruh berurutan di blok ini. Konflik
+      # merge-nya murni tekstual, bukan semantik.
+      - name: Guard rute (tidak ada href internal ke rute yang tidak terbangun)
+        run: node scripts/check-rute.mjs
+
       - name: Audit dependency (fail di high/critical)
         run: npm audit --omit=dev --audit-level=high
 
